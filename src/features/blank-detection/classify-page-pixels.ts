@@ -10,6 +10,7 @@ export function classifyPagePixels(
   worker: Worker,
   imageData: ImageData,
   signal: AbortSignal,
+  sensitivity = 50,
 ): Promise<BlankPageAnalysis> {
   if (signal.aborted) {
     return Promise.reject(createAbortError());
@@ -22,6 +23,7 @@ export function classifyPagePixels(
     requestId,
     width: imageData.width,
     height: imageData.height,
+    sensitivity,
     pixels: pixelBuffer,
   };
 

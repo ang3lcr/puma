@@ -16,6 +16,7 @@ interface AnalyzeDocumentOptions {
   pages: readonly ProjectPage[];
   renderQueue: PageRenderQueue;
   signal: AbortSignal;
+  sensitivity?: number;
   onPageAnalysis: (pageId: string, analysis: BlankPageAnalysis) => void;
   onProgress: (progress: BlankDetectionProgress) => void;
 }
@@ -25,6 +26,7 @@ export async function analyzeDocumentPages({
   pages,
   renderQueue,
   signal,
+  sensitivity = 50,
   onPageAnalysis,
   onProgress,
 }: AnalyzeDocumentOptions): Promise<'completed' | 'cancelled'> {
@@ -57,6 +59,7 @@ export async function analyzeDocumentPages({
           renderQueue,
           worker,
           signal,
+          sensitivity,
         );
       } catch (error) {
         if (signal.aborted || isAbortError(error)) {
@@ -94,6 +97,7 @@ async function analyzePage(
   renderQueue: PageRenderQueue,
   worker: Worker,
   signal: AbortSignal,
+  sensitivity: number,
 ): Promise<BlankPageAnalysis> {
   throwIfAborted(signal);
   const page = await document.getPage(projectPage.sourcePageNumber);
@@ -112,7 +116,7 @@ async function analyzePage(
     }
 
     const imageData = await renderPageSample(page, renderQueue, signal);
-    return classifyPagePixels(worker, imageData, signal);
+    return classifyPagePixels(worker, imageData, signal, sensitivity);
   } finally {
     page.cleanup();
   }

@@ -28,7 +28,10 @@ import {
   getBlankPageReasonLabel,
   getBlankPageStatusLabel,
 } from './features/blank-detection/presentation';
-import type { BlankPageReviewDecision } from './features/blank-detection/types';
+import type {
+  BlankPageAnalysis,
+  BlankPageReviewDecision,
+} from './features/blank-detection/types';
 import {
   getOrientationReasonLabel,
   getOrientationStatusLabel,
@@ -41,6 +44,7 @@ import {
   createDuplicatePageCommand,
   createMovePageCommand,
   createProjectHistoryState,
+  createRenameDocumentCommand,
   createRestorePageCommand,
   createRotatePageCommand,
   createSetPageCropBoxCommand,
@@ -78,7 +82,6 @@ interface FullReadRequest {
 }
 
 interface BlankScanState {
-  documentId: string;
   status: 'running' | 'completed' | 'cancelled' | 'failed';
   completed: number;
   total: number;
@@ -112,6 +115,11 @@ interface PdfExportUiState {
 
 function App() {
   const [theme, setTheme] = useState<Theme>('dark');
+  const [blankDetectionSensitivity, setBlankDetectionSensitivity] = useState(50);
+  const [exportFileName, setExportFileName] = useState('document-studio-combined');
+  const [documentNameDrafts, setDocumentNameDrafts] = useState<
+    ReadonlyMap<string, string>
+  >(() => new Map());
   const [maxPagesPerPart, setMaxPagesPerPart] = useState(1000);
   const [projectHistory, dispatchProjectAction] = useReducer(
     projectHistoryReducer,
@@ -222,7 +230,7 @@ function App() {
     (page) => page.documentId === activeDocumentId,
   );
   const activeDocumentPages = documentPages.filter((page) => !page.isDeleted);
-  const blankPageCandidates = activeDocumentPages.filter(
+  const blankPageCandidates = activeProjectPages.filter(
     (page) =>
       (page.blankAnalysis?.status === 'likely-blank' &&
         page.blankReviewDecision !== 'keep') ||
@@ -254,8 +262,7 @@ function App() {
       session.document,
     ]),
   );
-  const isBlankScanRunning =
-    blankScan?.documentId === activeDocumentId && blankScan.status === 'running';
+  const isBlankScanRunning = blankScan?.status === 'running';
   const isOrientationScanRunning =
     orientationScan?.documentId === activeDocumentId &&
     orientationScan.status === 'running';
@@ -296,13 +303,26 @@ function App() {
       return;
     }
 
+    const removedDocumentIds = command.inverse.flatMap((operation) =>
+      operation.type === 'remove-document' ? [operation.documentId] : [],
+    );
+    if (removedDocumentIds.length > 0) {
+      const nextSessions = new Map(pdfSessionsRef.current);
+      const removedSessions = removedDocumentIds.flatMap((documentId) => {
+        const session = nextSessions.get(documentId);
+        nextSessions.delete(documentId);
+        return session ? [session] : [];
+      });
+      pdfSessionsRef.current = nextSessions;
+      setPdfSessions(nextSessions);
+      for (const session of removedSessions) {
+        void session.loadingTask.destroy().catch((error: unknown) => {
+          console.error('Unable to release a removed PDF document.', error);
+        });
+      }
+    }
     const removesActiveDocument =
-      activeDocumentId !== null &&
-      command.inverse.some(
-        (operation) =>
-          operation.type === 'remove-document' &&
-          operation.documentId === activeDocumentId,
-      );
+      activeDocumentId !== null && removedDocumentIds.includes(activeDocumentId);
     if (removesActiveDocument) {
       setActiveDocumentId(null);
       setActivePageId(null);
@@ -502,7 +522,7 @@ function App() {
   function deletePages(pageIds: readonly string[]): void {
     if (isLoadingDocument || isPageAnalysisRunning || pageIds.length === 0) return;
     const pageIdSet = new Set(pageIds);
-    const targetPages = activeDocumentPages.filter((page) => pageIdSet.has(page.id));
+    const targetPages = activeProjectPages.filter((page) => pageIdSet.has(page.id));
     if (targetPages.length === 0) return;
 
     const commands = targetPages.map((page) =>
@@ -547,75 +567,117 @@ function App() {
   }
 
   async function runBlankScan(): Promise<void> {
-    if (
-      !activeDocument ||
-      !activeSession ||
-      activeDocumentPages.length === 0 ||
-      isPageAnalysisRunning
-    ) {
+    if (activeProjectPages.length === 0 || isPageAnalysisRunning) {
       return;
     }
 
     blankScanAbort.current?.abort();
     const controller = new AbortController();
     blankScanAbort.current = controller;
-    const documentId = activeDocument.id;
-    const pages = activeDocumentPages;
+    const pagesByDocument = new Map<
+      string,
+      Array<(typeof activeProjectPages)[number]>
+    >();
+    for (const page of activeProjectPages) {
+      const sourcePages = pagesByDocument.get(page.documentId);
+      if (sourcePages) sourcePages.push(page);
+      else pagesByDocument.set(page.documentId, [page]);
+    }
+    const total = activeProjectPages.length;
     let completed = 0;
-    setBlankScan({
-      documentId,
-      status: 'running',
-      completed,
-      total: pages.length,
-    });
+    setBlankScan({ status: 'running', completed, total });
 
     try {
       const { analyzeDocumentPages } = await import(
         './features/blank-detection/analyze-document'
       );
-      const result = await analyzeDocumentPages({
-        document: activeSession.document,
-        pages,
-        renderQueue,
-        signal: controller.signal,
-        onPageAnalysis: (pageId, analysis) => {
-          dispatchProject({
-            type: 'record-page-blank-analysis',
-            pageId,
-            analysis,
+      for (const [documentId, documentPages] of pagesByDocument) {
+        if (controller.signal.aborted) {
+          setBlankScan({ status: 'cancelled', completed, total });
+          return;
+        }
+
+        const sourceDocument = exportSources.get(documentId);
+        let session = pdfSessionsRef.current.get(documentId);
+        let groupCompleted = 0;
+        const completedBeforeGroup = completed;
+        try {
+          if (!sourceDocument?.file) {
+            throw new Error('The PDF source is unavailable.');
+          }
+          if (!session) {
+            const { openPdfDocument } = await import(
+              './features/documents/pdf-import'
+            );
+            session = await openPdfDocument(sourceDocument.file, {
+              requestPassword: (reason) =>
+                requestDocumentPassword(sourceDocument.fileName, reason),
+              confirmFullRead: (fileSize) =>
+                requestFullReadConfirmation(sourceDocument.fileName, fileSize),
+            });
+            rememberPdfSession(documentId, session);
+          }
+
+          const result = await analyzeDocumentPages({
+            document: session.document,
+            pages: documentPages,
+            renderQueue,
+            signal: controller.signal,
+            sensitivity: blankDetectionSensitivity,
+            onPageAnalysis: (pageId, analysis) => {
+              dispatchProject({
+                type: 'record-page-blank-analysis',
+                pageId,
+                analysis,
+              });
+            },
+            onProgress: (progress) => {
+              groupCompleted = progress.completed;
+              completed = completedBeforeGroup + groupCompleted;
+              setBlankScan({ status: 'running', completed, total });
+            },
           });
-        },
-        onProgress: (progress) => {
-          completed = progress.completed;
-          setBlankScan((current) =>
-            current?.documentId === documentId
-              ? { ...current, completed }
-              : current,
+          if (result === 'cancelled') {
+            setBlankScan({ status: 'cancelled', completed, total });
+            return;
+          }
+        } catch (error) {
+          if (controller.signal.aborted || isAbortError(error)) {
+            setBlankScan({ status: 'cancelled', completed, total });
+            return;
+          }
+          console.error(
+            `Unable to analyze pages from document "${documentId}".`,
+            error,
           );
-        },
-      });
-      setBlankScan({
-        documentId,
-        status: result,
-        completed,
-        total: pages.length,
-      });
+          const analysis: BlankPageAnalysis = {
+            status: 'needs-review',
+            reason: 'analysis-error',
+            confidence: null,
+            foregroundPixelCount: null,
+            foregroundPixelRatio: null,
+          };
+          for (const page of documentPages.slice(groupCompleted)) {
+            dispatchProject({
+              type: 'record-page-blank-analysis',
+              pageId: page.id,
+              analysis,
+            });
+            groupCompleted += 1;
+            completed += 1;
+            setBlankScan({ status: 'running', completed, total });
+          }
+        }
+        completed += documentPages.length - groupCompleted;
+        setBlankScan({ status: 'running', completed, total });
+      }
+      setBlankScan({ status: 'completed', completed, total });
     } catch (error) {
       if (controller.signal.aborted || isAbortError(error)) {
-        setBlankScan({
-          documentId,
-          status: 'cancelled',
-          completed,
-          total: pages.length,
-        });
+        setBlankScan({ status: 'cancelled', completed, total });
       } else {
         console.error('Unable to complete blank-page analysis.', error);
-        setBlankScan({
-          documentId,
-          status: 'failed',
-          completed,
-          total: pages.length,
-        });
+        setBlankScan({ status: 'failed', completed, total });
       }
     } finally {
       if (blankScanAbort.current === controller) {
@@ -777,7 +839,10 @@ function App() {
       if (asParts) {
         for await (const part of exportProjectPdfParts(options, startAtPart, maxPagesPerPart)) {
           if (controller.signal.aborted) throw new PdfExportError('cancelled');
-          downloadResult(part.result.bytes, `document-studio-parte-${String(part.index).padStart(2, '0')}.pdf`);
+          downloadResult(
+            part.result.bytes,
+            `${safePdfFileBaseName(exportFileName)}-parte-${String(part.index).padStart(2, '0')}.pdf`,
+          );
           completedParts += 1;
           totalPages += part.result.pageCount;
           setPdfExportState({ stage: 'copying', current: completedParts, total: part.total, errorCode: null, completedParts, totalParts: part.total });
@@ -785,7 +850,7 @@ function App() {
       } else {
         const result = await exportProjectPdf(options);
         if (controller.signal.aborted) throw new PdfExportError('cancelled');
-        downloadResult(result.bytes, 'document-studio-combined.pdf');
+        downloadResult(result.bytes, `${safePdfFileBaseName(exportFileName)}.pdf`);
         totalPages = result.pageCount;
       }
       setPdfExportState({
@@ -879,24 +944,6 @@ function App() {
   }, [fullReadRequest]);
 
   useEffect(() => {
-    const documentIds = new Set(projectHistory.project.documents.keys());
-    const removedSessions = [...pdfSessions].filter(
-      ([documentId]) => !documentIds.has(documentId),
-    );
-    if (removedSessions.length === 0) return;
-
-    const nextSessions = new Map(pdfSessions);
-    for (const [documentId] of removedSessions) nextSessions.delete(documentId);
-    pdfSessionsRef.current = nextSessions;
-    setPdfSessions(nextSessions);
-    for (const [, session] of removedSessions) {
-      void session.loadingTask.destroy().catch((error: unknown) => {
-        console.error('Unable to release a removed PDF document.', error);
-      });
-    }
-  }, [pdfSessions, projectHistory.project.documents]);
-
-  useEffect(() => {
     return () => {
       for (const session of pdfSessionsRef.current.values()) {
         void session.loadingTask.destroy().catch((error: unknown) => {
@@ -964,6 +1011,7 @@ function App() {
     setImportFailures([]);
 
     const failures: ImportFailure[] = [];
+    let initializeExportName = documents.length === 0;
     for (const file of files) {
       const fileName = safeFileName(file.name);
       setProgress({
@@ -988,6 +1036,10 @@ function App() {
         });
 
         const { session, ...documentRecord } = imported;
+        if (initializeExportName) {
+          setExportFileName(fileName.replace(/\.pdf$/i, ''));
+          initializeExportName = false;
+        }
         dispatchProject({ type: 'import-document', document: documentRecord });
         setSelectedOrientationPageIds(new Set());
         setSelectedBlankPageIds(new Set());
@@ -1087,6 +1139,39 @@ function App() {
     const files = Array.from(input.files ?? []);
     input.value = '';
     void importFiles(files);
+  }
+
+  function updateDocumentNameDraft(documentId: string, value: string): void {
+    setDocumentNameDrafts((current) => {
+      const next = new Map(current);
+      next.set(documentId, value);
+      return next;
+    });
+  }
+
+  function commitDocumentName(document: ProjectDocument): void {
+    const draft = documentNameDrafts.get(document.id);
+    setDocumentNameDrafts((current) => {
+      const next = new Map(current);
+      next.delete(document.id);
+      return next;
+    });
+    const fileName = sanitizeText(draft, 255);
+    if (
+      !fileName ||
+      fileName === document.fileName ||
+      !projectHistory.project.documents.has(document.id)
+    ) {
+      return;
+    }
+    dispatchProject({
+      type: 'execute',
+      command: createRenameDocumentCommand(
+        projectHistory.project,
+        document.id,
+        fileName,
+      ),
+    });
   }
 
   function selectThumbnailPage(pageId: string): void {
@@ -1366,30 +1451,56 @@ function App() {
               <ul className="document-list">
                 {documents.map((document) => (
                   <li key={document.id}>
-                    <button
+                    <div
                       className="document-list-item"
-                      type="button"
-                      aria-pressed={document.id === activeDocumentId}
                       data-document-color={documentColorIndices.get(document.id)}
-                      disabled={
-                        isLoadingDocument ||
-                        isPageAnalysisRunning ||
-                        document.file === null
-                      }
-                      onClick={() => void selectDocument(document)}
+                      data-document-selected={document.id === activeDocumentId}
                     >
                       <span
                         className="document-color-swatch"
                         aria-hidden="true"
                       />
-                      <span className="document-list-name">
-                        {document.fileName}
-                      </span>
+                      <input
+                        className="document-name-input"
+                        type="text"
+                        aria-label={es.documents.renameFile.replace(
+                          '{fileName}',
+                          document.fileName,
+                        )}
+                        value={
+                          documentNameDrafts.get(document.id) ??
+                          document.fileName
+                        }
+                        maxLength={255}
+                        aria-current={
+                          document.id === activeDocumentId ? 'true' : undefined
+                        }
+                        disabled={
+                          isLoadingDocument ||
+                          isPageAnalysisRunning ||
+                          document.file === null
+                        }
+                        onFocus={() => {
+                          if (document.id !== activeDocumentId) {
+                            void selectDocument(document);
+                          }
+                        }}
+                        onChange={(event) =>
+                          updateDocumentNameDraft(
+                            document.id,
+                            event.currentTarget.value,
+                          )
+                        }
+                        onBlur={() => commitDocumentName(document)}
+                        onKeyDown={(event: KeyboardEvent<HTMLInputElement>) => {
+                          if (event.key === 'Enter') event.currentTarget.blur();
+                        }}
+                      />
                       <span className="document-list-pages">
                         {formatNumber(document.pageCount)}{' '}
                         {es.documents.pageCountLabel}
                       </span>
-                    </button>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -1400,13 +1511,13 @@ function App() {
             <section className="thumbnail-section" aria-labelledby="pages-heading">
             <div className="panel-title-row">
               <h2 id="pages-heading">{es.documents.pagesHeading}</h2>
-              {activeSession && (
+              {documents.length > 0 && (
                 <button
                   className="blank-scan-button"
                   type="button"
                   disabled={
                     (!isBlankScanRunning &&
-                      (activeDocumentPages.length === 0 ||
+                      (activeProjectPages.length === 0 ||
                         isPageAnalysisRunning))
                   }
                   onClick={() =>
@@ -1421,8 +1532,7 @@ function App() {
                 </button>
               )}
             </div>
-            {activeDocument &&
-              blankScan?.documentId === activeDocument.id && (
+            {blankScan && (
                 <div className="blank-scan-status">
                   {blankScan.status === 'running' ? (
                     <>
@@ -1600,6 +1710,30 @@ function App() {
                 </span>
               </div>
               <p className="blank-pages-source">{es.blankDetection.blankPagesSource}</p>
+              <div className="blank-sensitivity-control">
+                <label htmlFor="blank-sensitivity">
+                  {es.blankDetection.sensitivityLabel}
+                  <span className="blank-sensitivity-value">
+                    {formatNumber(blankDetectionSensitivity)}%
+                  </span>
+                </label>
+                <input
+                  id="blank-sensitivity"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="5"
+                  value={blankDetectionSensitivity}
+                  disabled={isBlankScanRunning}
+                  aria-describedby="blank-sensitivity-hint"
+                  onChange={(event) =>
+                    setBlankDetectionSensitivity(Number(event.currentTarget.value))
+                  }
+                />
+                <p id="blank-sensitivity-hint">
+                  {es.blankDetection.sensitivityHint}
+                </p>
+              </div>
             <p className="blank-pages-count">
               {es.blankDetection.blankPagesCount.replace(
                 '{count}',
@@ -1648,15 +1782,21 @@ function App() {
                 </>
               )}
             </div>
-            {activeDocument && activeSession ? (
+            {blankPageCandidates.length > 0 && thumbnailDocuments.size > 0 ? (
               <ThumbnailList
-                key={`${activeDocument.id}-blank-review`}
+                key="combined-blank-review"
                 cache={thumbnailCache}
-                document={activeSession.document}
-                documentId={activeDocument.id}
+                document={
+                  activeSession?.document ??
+                  [...thumbnailDocuments.values()][0]!
+                }
+                documentId={activeDocument?.id ?? [...thumbnailDocuments.keys()][0]!}
+                sourceDocuments={thumbnailDocuments}
+                sourceColorIndices={documentColorIndices}
+                selectedDocumentId={activeDocumentId}
                 pages={blankPageCandidates}
                 selectedPageId={selectedPageId}
-                onSelectPage={setActivePageId}
+                onSelectPage={selectThumbnailPage}
                 onRestorePage={restorePage}
                 selectedOrientationPageIds={selectedOrientationPageIds}
                 onToggleOrientationPage={toggleOrientationPageSelection}
@@ -1821,6 +1961,19 @@ function App() {
             >
               <h3>{es.pdfExport.heading}</h3>
               <p>{es.pdfExport.description}</p>
+              <label className="export-file-name" htmlFor="export-file-name">
+                {es.documents.outputFileName}
+                <span>.pdf</span>
+              </label>
+              <input
+                id="export-file-name"
+                className="export-file-name-input"
+                type="text"
+                value={exportFileName}
+                maxLength={120}
+                disabled={isPdfExportRunning}
+                onChange={(event) => setExportFileName(event.currentTarget.value)}
+              />
               <p>
                 {es.pdfExport.pageSummary
                   .replace('{pages}', formatNumber(exportEstimate.pageCount))
@@ -2270,6 +2423,16 @@ function App() {
 
 function safeFileName(fileName: string): string {
   return sanitizeText(fileName, 255) ?? 'documento.pdf';
+}
+
+function safePdfFileBaseName(fileName: string): string {
+  const normalized =
+    sanitizeText(fileName, 120)
+      ?.replace(/[<>:"\\|?*]/g, '-')
+      .replaceAll('/', '-')
+      .replace(/\.pdf$/i, '')
+      .replace(/[. ]+$/g, '') ?? '';
+  return normalized || 'document-studio-combined';
 }
 
 function isAbortError(error: unknown): boolean {

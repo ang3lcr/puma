@@ -6,6 +6,7 @@ import {
   createDuplicatePageCommand,
   createMovePageCommand,
   createProjectHistoryState,
+  createRenameDocumentCommand,
   createRestorePageCommand,
   createRotatePageCommand,
   createSetPageCropBoxCommand,
@@ -45,6 +46,33 @@ function createDocument(
 }
 
 describe('project history', () => {
+  it('renames a source document and supports undo and redo', () => {
+    let history = projectHistoryReducer(createProjectHistoryState('project-1'), {
+      type: 'import-document',
+      document: createDocument('document-1', 1),
+    });
+    history = projectHistoryReducer(history, {
+      type: 'execute',
+      command: createRenameDocumentCommand(
+        history.project,
+        'document-1',
+        'edited-source.pdf',
+      ),
+    });
+
+    expect(history.project.documents.get('document-1')?.fileName).toBe(
+      'edited-source.pdf',
+    );
+    history = projectHistoryReducer(history, { type: 'undo' });
+    expect(history.project.documents.get('document-1')?.fileName).toBe(
+      'document-1.pdf',
+    );
+    history = projectHistoryReducer(history, { type: 'redo' });
+    expect(history.project.documents.get('document-1')?.fileName).toBe(
+      'edited-source.pdf',
+    );
+  });
+
   it('creates stable page records and undoes/redoes an imported document', () => {
     const initial = createProjectHistoryState('project-1');
     const document = createDocument('document-1', 2);

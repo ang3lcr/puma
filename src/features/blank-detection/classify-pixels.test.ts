@@ -46,17 +46,39 @@ describe('classifyPixelData', () => {
     });
   });
 
-  it('routes sparse marks to manual review instead of calling the page blank', () => {
+  it('ignores a few isolated scan specks on an otherwise white page', () => {
     const pixels = createWhitePixels(100, 100);
-    setForegroundPixels(pixels, [5050]);
+    setForegroundPixels(pixels, [5050, 1010]);
+
+    expect(classifyPixelData(pixels, 100, 100)).toMatchObject({
+      status: 'likely-blank',
+      reason: 'no-visible-content',
+      foregroundPixelCount: 2,
+      foregroundPixelRatio: 0.0002,
+    });
+  });
+
+  it('routes a broader sparse mark pattern to manual review', () => {
+    const pixels = createWhitePixels(100, 100);
+    setForegroundPixels(pixels, [5050, 1010, 3030, 7070, 2020, 8080]);
 
     expect(classifyPixelData(pixels, 100, 100)).toMatchObject({
       status: 'needs-review',
       reason: 'sparse-content',
       confidence: null,
-      foregroundPixelCount: 1,
-      foregroundPixelRatio: 0.0001,
+      foregroundPixelCount: 6,
+      foregroundPixelRatio: 0.0006,
     });
+  });
+
+  it('uses sensitivity to catch faint marks that would otherwise look blank', () => {
+    const pixels = createWhitePixels(100, 100);
+    setGrayPixels(pixels, Array.from({ length: 10 }, (_, index) => index), 240);
+
+    expect(classifyPixelData(pixels, 100, 100, 0).status).toBe('likely-blank');
+    expect(classifyPixelData(pixels, 100, 100, 100).status).toBe(
+      'content-detected',
+    );
   });
 
   it('identifies substantial visible content without recommending deletion', () => {
@@ -110,5 +132,18 @@ function setForegroundPixels(
     pixels[offset] = 0;
     pixels[offset + 1] = 0;
     pixels[offset + 2] = 0;
+  }
+}
+
+function setGrayPixels(
+  pixels: Uint8ClampedArray,
+  pixelIndexes: readonly number[],
+  level: number,
+): void {
+  for (const index of pixelIndexes) {
+    const offset = index * 4;
+    pixels[offset] = level;
+    pixels[offset + 1] = level;
+    pixels[offset + 2] = level;
   }
 }

@@ -39,7 +39,7 @@ export const es = {
   blankDetection: {
     region: 'Detección de páginas en blanco',
     blankPagesHeading: 'Hojas en blanco encontradas',
-    blankPagesSource: 'En el documento activo',
+    blankPagesSource: 'En todos los documentos del proyecto',
     blankPagesEmpty: 'Todavía no se encontraron hojas en blanco.',
     blankPagesCount: '{count} encontradas',
     selectAllBlankPages: 'Seleccionar todas',
@@ -56,6 +56,9 @@ export const es = {
     scanCancelled:
       'Análisis cancelado; los resultados parciales se conservaron.',
     scanFailed: 'No se pudo completar el análisis de páginas.',
+    sensitivityLabel: 'Sensibilidad a marcas tenues',
+    sensitivityHint:
+      'Un valor mayor detecta trazos más tenues y evita marcar páginas con contenido como vacías. Cambia el valor y vuelve a analizar para actualizar los resultados.',
     progress: 'Progreso del análisis de páginas',
     reviewHeading: 'Análisis de página',
     notAnalyzed: 'Esta página todavía no se ha analizado.',
@@ -148,6 +151,8 @@ export const es = {
     importButton: 'Seleccionar PDF',
     addAnotherPdf: 'Agregar otro PDF',
     reopenForThumbnail: 'Abre el archivo para ver esta miniatura.',
+    renameFile: 'Nombre para {fileName}',
+    outputFileName: 'Nombre del PDF de salida',
     importDescription: 'o arrastra archivos PDF aquí',
     sourceNote: 'Los originales permanecen en este dispositivo.',
     importing: 'Leyendo documento',

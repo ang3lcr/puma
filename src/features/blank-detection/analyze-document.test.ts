@@ -25,6 +25,7 @@ const projectPage: ProjectPage = {
 };
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -58,6 +59,58 @@ describe('analyzeDocumentPages', () => {
     });
     expect(renderQueue.enqueue).not.toHaveBeenCalled();
     expect(page.cleanup).toHaveBeenCalledOnce();
+  });
+
+  it('analyzes every supplied page in order and reports a failed page without skipping the rest', async () => {
+    vi.stubGlobal('Worker', TestWorker);
+    const pages = [1, 2, 3, 4].map((sourcePageNumber) => ({
+      ...projectPage,
+      id: `document-1:page:${sourcePageNumber}`,
+      sourcePageNumber,
+    }));
+    const pdfPages = new Map(
+      [1, 2, 4].map((pageNumber) => [
+        pageNumber,
+        {
+          getAnnotations: vi.fn().mockResolvedValue([{ subtype: 'Link' }]),
+          cleanup: vi.fn(),
+        },
+      ]),
+    );
+    const getPage = vi.fn(async (pageNumber: number) => {
+      if (pageNumber === 3) throw new Error('page load failed');
+      const page = pdfPages.get(pageNumber);
+      if (!page) throw new Error(`Missing test page ${pageNumber}`);
+      return page;
+    });
+    const onPageAnalysis = vi.fn();
+    const onProgress = vi.fn();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    await expect(
+      analyzeDocumentPages({
+        document: { getPage } as unknown as PDFDocumentProxy,
+        pages,
+        renderQueue: { enqueue: vi.fn() } as unknown as PageRenderQueue,
+        signal: new AbortController().signal,
+        onPageAnalysis,
+        onProgress,
+      }),
+    ).resolves.toBe('completed');
+
+    expect(getPage.mock.calls.map(([pageNumber]) => pageNumber)).toEqual([
+      1, 2, 3, 4,
+    ]);
+    expect(onPageAnalysis.mock.calls.map(([pageId]) => pageId)).toEqual(
+      pages.map((page) => page.id),
+    );
+    expect(onPageAnalysis.mock.calls[2]?.[1]).toMatchObject({
+      status: 'needs-review',
+      reason: 'analysis-error',
+    });
+    expect(onProgress.mock.calls.map(([progress]) => progress.completed)).toEqual([
+      1, 2, 3, 4,
+    ]);
   });
 
   it('stops after cancellation while annotations are being read', async () => {

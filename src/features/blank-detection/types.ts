@@ -25,6 +25,7 @@ export interface BlankDetectionWorkerRequest {
   readonly requestId: number;
   readonly width: number;
   readonly height: number;
+  readonly sensitivity: number;
   readonly pixels: ArrayBuffer;
 }
 

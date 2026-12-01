@@ -1,12 +1,47 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { importPdfFile } from './features/documents/pdf-import';
 import { PdfImportError } from './features/documents/pdf-import-error';
+import { analyzeDocumentPages } from './features/blank-detection/analyze-document';
 import App from './App';
 
 vi.mock('./features/documents/pdf-import', () => ({
   importPdfFile: vi.fn(),
+}));
+
+vi.mock('./features/blank-detection/analyze-document', () => ({
+  analyzeDocumentPages: vi.fn(
+    async (options: {
+      pages: readonly { id: string }[];
+      onPageAnalysis: (
+        pageId: string,
+        analysis: {
+          status: 'likely-blank';
+          reason: 'no-visible-content';
+          confidence: null;
+          foregroundPixelCount: number;
+          foregroundPixelRatio: number;
+        },
+      ) => void;
+      onProgress: (progress: { completed: number; total: number }) => void;
+    }) => {
+      options.pages.forEach((page, index) => {
+        options.onPageAnalysis(page.id, {
+          status: 'likely-blank',
+          reason: 'no-visible-content',
+          confidence: null,
+          foregroundPixelCount: 0,
+          foregroundPixelRatio: 0,
+        });
+        options.onProgress({
+          completed: index + 1,
+          total: options.pages.length,
+        });
+      });
+      return 'completed';
+    },
+  ),
 }));
 
 vi.mock('@tanstack/react-virtual', () => ({
@@ -37,6 +72,7 @@ describe('Document Studio initial workspace', () => {
 
   beforeEach(() => {
     vi.mocked(importPdfFile).mockReset();
+    vi.mocked(analyzeDocumentPages).mockClear();
   });
 
   it('renders the Spanish workspace and local PDF import controls', () => {
@@ -168,8 +204,13 @@ describe('Document Studio initial workspace', () => {
       new File(['second'], 'second.pdf', { type: 'application/pdf' }),
     ]);
 
-    expect(await screen.findByRole('button', { name: /first\.pdf/ })).toBeInTheDocument();
-    expect(await screen.findByRole('button', { name: /second\.pdf/ })).toBeInTheDocument();
+    const firstNameInput = await screen.findByRole('textbox', {
+      name: 'Nombre para first.pdf',
+    });
+    expect(
+      await screen.findByRole('textbox', { name: 'Nombre para second.pdf' }),
+    ).toBeInTheDocument();
+    expect(firstNameInput).toHaveValue('first.pdf');
     expect(
       screen.getByRole('button', { name: 'Agregar otro PDF' }),
     ).toBeEnabled();
@@ -184,11 +225,32 @@ describe('Document Studio initial workspace', () => {
     const [firstThumbnail, secondThumbnail] =
       thumbnailRegion!.querySelectorAll('.thumbnail-card');
     expect(secondThumbnail).toHaveClass('is-source-selected');
-    await user.click(screen.getByRole('button', { name: /first\.pdf/ }));
+    await user.click(firstNameInput);
     await waitFor(() =>
       expect(firstThumbnail).toHaveClass('is-source-selected'),
     );
     expect(secondThumbnail).not.toHaveClass('is-source-selected');
+    await user.clear(firstNameInput);
+    await user.type(firstNameInput, 'edited-first.pdf');
+    fireEvent.blur(firstNameInput);
+    expect(firstNameInput).toHaveValue('edited-first.pdf');
+    expect(
+      screen.getByRole('textbox', { name: /Nombre del PDF de salida/ }),
+    ).toHaveValue('first');
+    await user.click(
+      screen.getByRole('button', { name: 'Analizar páginas en blanco' }),
+    );
+    await waitFor(() =>
+      expect(analyzeDocumentPages).toHaveBeenCalledTimes(2),
+    );
+    const analyzedPageIds = vi
+      .mocked(analyzeDocumentPages)
+      .mock.calls.flatMap(([options]) => options.pages.map((page) => page.id));
+    expect(analyzedPageIds).toEqual([
+      'first.pdf:page:1',
+      'second.pdf:page:1',
+    ]);
+    expect(await screen.findByText('2 encontradas')).toBeInTheDocument();
     expect(mockImport).toHaveBeenCalledTimes(2);
     await waitFor(() => expect(input).toBeEnabled());
   });

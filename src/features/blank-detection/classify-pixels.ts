@@ -1,8 +1,5 @@
 import type { BlankPageAnalysis } from './types';
 
-const strongContrastThreshold = 24;
-const weakContrastThreshold = 12;
-const contentPixelRatioThreshold = 0.001;
 const minimumBackgroundLuminance = 200;
 const backgroundPercentile = 0.9;
 
@@ -10,6 +7,7 @@ export function classifyPixelData(
   pixels: Uint8ClampedArray,
   width: number,
   height: number,
+  sensitivity = 50,
 ): BlankPageAnalysis {
   if (
     !Number.isSafeInteger(width) ||
@@ -20,6 +18,14 @@ export function classifyPixelData(
   ) {
     throw new Error('Blank detection received invalid pixel dimensions.');
   }
+
+  const normalizedSensitivity = Math.min(100, Math.max(0, sensitivity)) / 100;
+  const strongContrastThreshold = Math.round(36 - 24 * normalizedSensitivity);
+  const weakContrastThreshold = Math.round(20 - 16 * normalizedSensitivity);
+  const contentPixelRatioThreshold =
+    normalizedSensitivity <= 0.5
+      ? 0.002 - 0.002 * normalizedSensitivity
+      : 0.001 - 0.0019 * (normalizedSensitivity - 0.5);
 
   const luminanceHistogram = new Uint32Array(256);
   for (let offset = 0; offset < pixels.length; offset += 4) {
@@ -76,6 +82,18 @@ export function classifyPixelData(
   }
 
   const foregroundPixelRatio = foregroundPixelCount / totalPixelCount;
+  // Low-resolution scans often contain a handful of isolated dark pixels from
+  // dust or compression. They should not turn an otherwise white sheet into a
+  // content page. Keep a small absolute floor as well as the sensitivity-based
+  // density threshold so the result is stable across page sizes.
+  const minimumForegroundPixelCount = Math.max(
+    3,
+    Math.ceil(totalPixelCount * 0.0001),
+  );
+  const sparseNoisePixelBudget = Math.max(
+    4,
+    Math.ceil(totalPixelCount * 0.0004),
+  );
   if (backgroundLuminance < minimumBackgroundLuminance) {
     return {
       status: 'needs-review',
@@ -86,7 +104,7 @@ export function classifyPixelData(
     };
   }
   if (
-    foregroundPixelCount > 0 &&
+    foregroundPixelCount >= minimumForegroundPixelCount &&
     foregroundPixelRatio >= contentPixelRatioThreshold
   ) {
     return {
@@ -97,7 +115,10 @@ export function classifyPixelData(
       foregroundPixelRatio,
     };
   }
-  if (uncertainPixelCount > 0) {
+  if (
+    uncertainPixelCount > sparseNoisePixelBudget ||
+    foregroundPixelCount > sparseNoisePixelBudget
+  ) {
     return {
       status: 'needs-review',
       reason: 'sparse-content',

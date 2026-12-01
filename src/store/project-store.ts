@@ -43,6 +43,11 @@ export type ProjectOperation =
       documentId: string;
     }
   | {
+      type: 'set-document-file-name';
+      documentId: string;
+      fileName: string;
+    }
+  | {
       type: 'insert-page';
       page: ProjectPage;
       index: number;
@@ -204,6 +209,29 @@ export function createDocumentImportCommand(
   };
 }
 
+export function createRenameDocumentCommand(
+  project: Project,
+  documentId: string,
+  fileName: string,
+): ProjectCommand {
+  const document = project.documents.get(documentId);
+  const nextFileName = fileName.trim();
+  if (!document || !nextFileName) {
+    throw new Error('A document name must not be empty.');
+  }
+  return {
+    label: 'Renombrar archivo',
+    forward: [{ type: 'set-document-file-name', documentId, fileName: nextFileName }],
+    inverse: [
+      {
+        type: 'set-document-file-name',
+        documentId,
+        fileName: document.fileName,
+      },
+    ],
+  };
+}
+
 export function applyProjectOperations(
   project: Project,
   operations: readonly ProjectOperation[],
@@ -243,6 +271,14 @@ export function applyProjectOperations(
         }
         documents.delete(operation.documentId);
         documentOrder.splice(documentIndex, 1);
+        break;
+      }
+      case 'set-document-file-name': {
+        const document = documents.get(operation.documentId);
+        if (!document || !operation.fileName.trim()) {
+          throw new Error(`Document "${operation.documentId}" cannot be renamed.`);
+        }
+        documents.set(document.id, { ...document, fileName: operation.fileName });
         break;
       }
       case 'insert-page': {
